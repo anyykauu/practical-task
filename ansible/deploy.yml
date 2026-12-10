@@ -61,7 +61,9 @@
       ansible.builtin.file:
         path: /opt/practical-task/certs
         state: directory
-        mode: '0700'
+        owner: root
+        group: '99'
+        mode: '0750'
 
     - name: Check whether deployment environment already exists
       ansible.builtin.stat:
@@ -104,11 +106,20 @@
         printf 'subjectAltName=DNS:docs.{{ deploy_domain }},DNS:auth.{{ deploy_domain }}\nextendedKeyUsage=serverAuth\n' > server.ext
         openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 825 -sha256 -extfile server.ext
         cat server.crt server.key > server.pem
-        chmod 0600 ca.key server.key server.pem
+        chgrp 99 server.pem
+        chmod 0600 ca.key server.key
+        chmod 0640 server.pem
         chmod 0644 ca.crt server.crt
       args:
         executable: /bin/bash
       no_log: true
+
+    - name: Set HAProxy certificate permissions
+      ansible.builtin.file:
+        path: /opt/practical-task/certs/server.pem
+        owner: root
+        group: '99'
+        mode: '0640'
 
     - name: Create production environment once; preserve keys on reruns
       when: not env_stat.stat.exists
