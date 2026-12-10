@@ -6,44 +6,186 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-outline}
       POSTGRES_USER: ${POSTGRES_USER:-outline}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
+    volumes: [postgres_data:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-outline} -d ${POSTGRES_DB:-outline}"]
       interval: 10s
       timeout: 5s
       retries: 5
+    networks: [backend]
+
+  authentik-postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?Set AUTHENTIK_POSTGRES_PASSWORD in .env}
+    volumes: [authentik_postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authentik -d authentik"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [backend]
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    volumes:
-      - redis_data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis_data:/data]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
+    networks: [backend]
 
   outline:
-    image: docker.getoutline.com/outlinewiki/outline:latest
+    image: docker.getoutline.com/outlinewiki/outline:${OUTLINE_VERSION:-1.13.0}
     restart: unless-stopped
     env_file: .env
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-outline}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-outline}
       REDIS_URL: redis://redis:6379
-      PGSSLMODE: ${PGSSLMODE:-disable}
-    ports:
-      - "127.0.0.1:${OUTLINE_PORT:-3000}:3000"
+      PGSSLMODE: disable
+      URL: https://docs.${BASE_DOMAIN:?Set BASE_DOMAIN in .env}
+      FORCE_HTTPS: "true"
+      PORT: 3000
+      OIDC_ISSUER_URL: https://auth.${BASE_DOMAIN}/application/o/outline/
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/project-ca.crt
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_DISPLAY_NAME: Authentik
+    expose: ["3000"]
+    extra_hosts:
+      - "auth.${BASE_DOMAIN}:host-gateway"
     volumes:
       - outline_data:/var/lib/outline/data
+      - ./certs/ca.crt:/etc/ssl/certs/project-ca.crt:ro
     depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      authentik-server: {condition: service_started}
+    networks: [backend]
+
+  pgadmin:
+    image: dpage/pgadmin4:${PGADMIN_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:?Set PGADMIN_EMAIL in .env}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:?Set PGADMIN_PASSWORD in .env}
+      PGADMIN_CONFIG_SERVER_MODE: "True"
+      SCRIPT_NAME: /pgadmin
+      PGADMIN_CONFIG_APPLICATION_ROOT: "'/pgadmin/'"
+    volumes: [pgadmin_data:/var/lib/pgadmin]
+    expose: ["80"]
+    depends_on: [postgres]
+    networks: [backend]
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.11.0}
+    restart: unless-stopped
+    command: server
+    environment:
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?Set AUTHENTIK_SECRET_KEY in .env}
+      AUTHENTIK_POSTGRESQL__HOST: authentik-postgres
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD}
+      AUTHENTIK_LISTEN__HTTP: 0.0.0.0:9000
+      AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS: 172.16.0.0/12,192.168.0.0/16
+      AUTHENTIK_LISTEN__METRICS: 0.0.0.0:9300
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+    volumes: [authentik_media:/media, authentik_templates:/templates]
+    expose: ["9000", "9300"]
+    depends_on:
+      authentik-postgres: {condition: service_healthy}
+    networks: [backend]
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.11.0}
+    restart: unless-stopped
+    command: worker
+    environment:
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?Set AUTHENTIK_SECRET_KEY in .env}
+      AUTHENTIK_POSTGRESQL__HOST: authentik-postgres
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD}
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+    volumes: [authentik_media:/media, authentik_templates:/templates]
+    depends_on:
+      authentik-postgres: {condition: service_healthy}
+    networks: [backend]
+
+  haproxy:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./certs:/usr/local/etc/haproxy/certs:ro
+    depends_on: [outline, pgadmin, grafana, authentik-server, prometheus]
+    networks: [backend]
+
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_VERSION:-v3.5.0}
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--web.external-url=/prometheus/", "--web.route-prefix=/prometheus"]
+    volumes: [./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro, prometheus_data:/prometheus]
+    expose: ["9090"]
+    networks: [backend, monitoring]
+
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION:-12.1.0}
+    restart: unless-stopped
+    environment:
+      GF_SERVER_ROOT_URL: https://docs.${BASE_DOMAIN}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes: [grafana_data:/var/lib/grafana, ./grafana/provisioning:/etc/grafana/provisioning:ro, ./grafana/provisioning/dashboards:/var/lib/grafana/dashboards:ro]
+    expose: ["3000"]
+    networks: [backend, monitoring]
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:${POSTGRES_EXPORTER_VERSION:-v0.17.1}
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-outline}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-outline}?sslmode=disable
+    expose: ["9187"]
+    depends_on: [postgres]
+    networks: [backend, monitoring]
+
+  haproxy-exporter:
+    image: quay.io/prometheus/haproxy-exporter:${HAPROXY_EXPORTER_VERSION:-v0.15.0}
+    restart: unless-stopped
+    command: ["--haproxy.scrape-uri=http://haproxy:8404/stats;csv"]
+    expose: ["9101"]
+    depends_on: [haproxy]
+    networks: [backend, monitoring]
+
+  blackbox-exporter:
+    image: quay.io/prometheus/blackbox-exporter:${BLACKBOX_VERSION:-v0.27.0}
+    restart: unless-stopped
+    command: ["--config.file=/etc/blackbox_exporter/config.yml"]
+    volumes: [./prometheus/blackbox.yml:/etc/blackbox_exporter/config.yml:ro]
+    expose: ["9115"]
+    networks: [backend, monitoring]
+
+networks:
+  backend:
+  monitoring:
 
 volumes:
   postgres_data:
+  authentik_postgres_data:
   redis_data:
   outline_data:
+  pgadmin_data:
+  authentik_media:
+  authentik_templates:
+  prometheus_data:
+  grafana_data:

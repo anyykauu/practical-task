@@ -1,1 +1,11 @@
 .env
+.env.*
+!.env.example
+*.key
+*.pem
+certs/*
+!certs/.gitkeep
+ansible/inventory/hosts.ini
+*.retry
+outputs/*.crt
+backups/

@@ -1,0 +1,192 @@
+---
+- name: Deploy Practical Task stack to Ubuntu 24.04
+  hosts: outline
+  become: true
+  vars_prompt:
+    - name: deploy_domain
+      prompt: "Base DNS domain with docs/auth hostnames pointing to this server"
+      private: false
+    - name: deploy_pg_password
+      prompt: "New PostgreSQL password; use letters and digits"
+      private: true
+    - name: deploy_pgadmin_email
+      prompt: "PGAdmin administrator email"
+      private: false
+    - name: deploy_pgadmin_password
+      prompt: "PGAdmin password"
+      private: true
+    - name: deploy_grafana_password
+      prompt: "Grafana administrator password"
+      private: true
+  tasks:
+    - name: Install Docker Engine, Compose plugin, Git and OpenSSL
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2, git, openssl, ca-certificates, ufw]
+        state: present
+        update_cache: true
+
+    - name: Allow SSH, HTTP and HTTPS and enable UFW
+      ansible.builtin.command:
+        cmd: ufw allow {{ item }}/tcp
+      loop: ["22", "80", "443"]
+      register: ufw_allow
+      changed_when: "'Skipping' not in ufw_allow.stdout"
+
+    - name: Enable UFW
+      ansible.builtin.command:
+        cmd: ufw --force enable
+      register: ufw_enable
+      changed_when: "'Firewall is active' in ufw_enable.stdout"
+
+    - name: Enable Docker
+      ansible.builtin.service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Create project directory
+      ansible.builtin.file:
+        path: /opt/practical-task
+        state: directory
+        mode: '0750'
+
+    - name: Checkout public repository
+      ansible.builtin.git:
+        repo: https://github.com/anyykauu/practical-task.git
+        dest: /opt/practical-task
+        version: main
+        update: true
+
+    - name: Create private certificate directory
+      ansible.builtin.file:
+        path: /opt/practical-task/certs
+        state: directory
+        mode: '0700'
+
+    - name: Check whether deployment environment already exists
+      ansible.builtin.stat:
+        path: /opt/practical-task/.env
+      register: env_stat
+
+    - name: Generate stable random values for first install
+      when: not env_stat.stat.exists
+      block:
+        - name: Generate Outline encryption key
+          ansible.builtin.command: openssl rand -hex 32
+          register: outline_secret
+          changed_when: false
+          no_log: true
+        - name: Generate Outline utility key
+          ansible.builtin.command: openssl rand -hex 32
+          register: utils_secret
+          changed_when: false
+          no_log: true
+        - name: Generate Authentik secret
+          ansible.builtin.command: openssl rand -base64 60
+          register: authentik_secret
+          changed_when: false
+          no_log: true
+        - name: Generate Authentik database password
+          ansible.builtin.command: openssl rand -hex 24
+          register: authentik_db_password
+          changed_when: false
+          no_log: true
+
+    - name: Generate CA and certificate with SANs for service subdomains
+      when: not env_stat.stat.exists
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd /opt/practical-task/certs
+        openssl genrsa -out ca.key 4096
+        openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 -subj "/CN={{ deploy_domain }} project CA" -out ca.crt
+        openssl genrsa -out server.key 2048
+        openssl req -new -key server.key -subj "/CN=docs.{{ deploy_domain }}" -out server.csr
+        printf 'subjectAltName=DNS:docs.{{ deploy_domain }},DNS:auth.{{ deploy_domain }}\nextendedKeyUsage=serverAuth\n' > server.ext
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 825 -sha256 -extfile server.ext
+        cat server.crt server.key > server.pem
+        chmod 0600 ca.key server.key server.pem
+        chmod 0644 ca.crt server.crt
+      args:
+        executable: /bin/bash
+      no_log: true
+
+    - name: Create production environment once; preserve keys on reruns
+      when: not env_stat.stat.exists
+      ansible.builtin.copy:
+        dest: /opt/practical-task/.env
+        mode: '0600'
+        content: |
+          BASE_DOMAIN={{ deploy_domain }}
+          URL=https://docs.{{ deploy_domain }}
+          FORCE_HTTPS=true
+          SECRET_KEY={{ outline_secret.stdout }}
+          UTILS_SECRET={{ utils_secret.stdout }}
+          OIDC_ISSUER_URL=https://auth.{{ deploy_domain }}/application/o/outline/
+          POSTGRES_DB=outline
+          POSTGRES_USER=outline
+          POSTGRES_PASSWORD={{ deploy_pg_password }}
+          PGSSLMODE=disable
+          AUTHENTIK_SECRET_KEY={{ authentik_secret.stdout | trim }}
+          AUTHENTIK_POSTGRES_PASSWORD={{ authentik_db_password.stdout }}
+          PGADMIN_EMAIL={{ deploy_pgadmin_email }}
+          PGADMIN_PASSWORD={{ deploy_pgadmin_password }}
+          GRAFANA_ADMIN_USER=admin
+          GRAFANA_ADMIN_PASSWORD={{ deploy_grafana_password }}
+          OUTLINE_VERSION=1.13.0
+          AUTHENTIK_VERSION=2026.11.0
+          PGADMIN_VERSION=9.19
+          PROMETHEUS_VERSION=v3.5.0
+          GRAFANA_VERSION=12.1.0
+          POSTGRES_EXPORTER_VERSION=v0.17.1
+          HAPROXY_EXPORTER_VERSION=v0.15.0
+          BLACKBOX_VERSION=v0.27.0
+      no_log: true
+
+    - name: Write HAProxy config using selected domain
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/templates/haproxy.cfg.j2"
+        dest: /opt/practical-task/haproxy/haproxy.cfg
+        mode: '0644'
+      vars:
+        base_domain: "{{ deploy_domain }}"
+
+    - name: Start stack
+      ansible.builtin.command:
+        cmd: docker compose up -d
+        chdir: /opt/practical-task
+      register: compose_result
+      changed_when: "'Started' in compose_result.stdout or 'Created' in compose_result.stdout"
+
+    - name: Show container state
+      ansible.builtin.command:
+        cmd: docker compose ps
+        chdir: /opt/practical-task
+      register: compose_status
+      changed_when: false
+
+    - name: Print state
+      ansible.builtin.debug:
+        var: compose_status.stdout_lines
+
+    - name: Display CA certificate location
+      ansible.builtin.debug:
+        msg: "Install /opt/practical-task/certs/ca.crt on client devices as a trusted root CA; secure transfer is required."
+
+    - name: Ensure output directory exists on the Ansible controller
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../outputs"
+        state: directory
+        mode: '0700'
+      delegate_to: localhost
+      become: false
+
+    - name: Fetch public CA certificate to controller
+      ansible.builtin.fetch:
+        src: /opt/practical-task/certs/ca.crt
+        dest: "{{ playbook_dir }}/../outputs/ca-{{ deploy_domain }}.crt"
+        flat: true
+
+
+
+
+
