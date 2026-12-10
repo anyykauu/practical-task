@@ -42,7 +42,7 @@ services:
     networks: [backend]
 
   outline:
-    image: docker.getoutline.com/outlinewiki/outline:${OUTLINE_VERSION:-1.13.0}
+    image: outlinewiki/outline:${OUTLINE_VERSION:-1.13.0}
     restart: unless-stopped
     env_file: .env
     environment:
