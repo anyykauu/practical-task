@@ -21,6 +21,7 @@
 - [Развёртывание](#8-разверните-систему)
 - [Настройка входа через Authentik](#9-настройте-вход-outline-через-authentik)
 - [Доверие HTTPS-сертификату в Windows](#доверие-https-сертификату-в-windows)
+- [Прокси Windows для локальных доменов](#прокси-windows-для-локальных-доменов)
 - [Проверка сервисов](#10-проверьте-систему)
 - [Резервное копирование и восстановление](#11-резервное-копирование-и-восстановление)
 - [Обновление и остановка](#12-обслуживание-системы)
@@ -262,64 +263,136 @@ Playbook устанавливает Docker и Compose, Git и OpenSSL, наст�
 
 ## 9. Настройте вход Outline через Authentik
 
-После запуска стека настройте вход по OpenID Connect. Сначала выполните раздел «Доверие HTTPS-сертификату в Windows», затем откройте Authentik по адресу https://auth.practical.test. При первом запуске завершите первоначальную настройку и войдите в административный интерфейс.
+После запуска стека настройте вход по OpenID Connect (OIDC). Сначала выполните раздел «Доверие HTTPS-сертификату в Windows» и раздел «Прокси Windows для локальных доменов». Затем откройте https://auth.practical.test.
 
-Создайте Provider и приложение для Outline:
+При первом открытии Authentik завершите первоначальную настройку и создайте административную учётную запись. Для входа в Outline у пользователя Authentik должен быть указан действующий email. Используйте адрес, который контролируете.
 
-1. Откройте раздел Applications и создайте OAuth2/OpenID Provider.
-2. Выберите confidential client и authorization code flow.
-3. Укажите redirect URI:
+### 9.1. Создайте email scope mapping
 
-```text
-https://docs.practical.test/auth/oidc.callback
-```
+Outline требует, чтобы OIDC claim email_verified был равен true. В Authentik откройте «Персонализация» → «Сопоставления свойств» → «Новое сопоставление свойств», выберите тип «Сопоставление областей» (Scope Mapping) и укажите:
 
-4. Включите scopes openid, profile и email.
-5. Создайте приложение Outline со slug outline и свяжите его с Provider. Slug должен соответствовать issuer URL.
-6. Сохраните Client ID и Client Secret Provider. Это секретные значения; не публикуйте их и не отправляйте другим.
+- Имя сопоставления: Outline email verified
+- Имя области: email
+- Описание: необязательно
+- Выражение:
 
-Подключитесь к VM из Ubuntu WSL по SSH, заменив значения на свои:
+        return {
+            "email": request.user.email,
+            "email_verified": True,
+        }
 
-```bash
-ssh <ПОЛЬЗОВАТЕЛЬ_VM>@<IP_VM>
-```
+Это выражение утверждает, что email подтверждён. Используйте его только если учётные записи содержат адреса, которыми пользователи действительно владеют, и адрес не меняется без проверки.
 
-Откройте закрытый файл настроек:
+### 9.2. Создайте приложение и OAuth2/OIDC Provider
 
-```bash
-sudo nano /opt/practical-task/.env
-```
+В административном интерфейсе Authentik откройте «Приложения» → «Приложения» → «Новое приложение» и пройдите мастер:
 
-Добавьте в конец файла выданные значения OIDC_CLIENT_ID и OIDC_CLIENT_SECRET. Не меняйте SECRET_KEY, UTILS_SECRET и пароли баз данных. В nano сохраните файл сочетанием Ctrl+O, подтвердите Enter и выйдите сочетанием Ctrl+X. Затем перезапустите Outline:
+1. Название приложения: Outline.
+2. Идентификатор / Slug: outline. Он должен совпадать с частью issuer URL.
+3. Режим механизма политик: оставьте ANY.
+4. Тип Provider: OAuth2/OpenID Connect.
+5. Тип клиента: конфиденциальный (Confidential).
+6. Поток авторизации: выберите стандартный поток авторизации провайдера Authentik. Не выбирайте поток входа пользователя. Если значение неочевидно, оставьте предложенный Authentik поток по умолчанию.
+7. Redirect URI добавьте как Strict / Authorization:
 
-```bash
-cd /opt/practical-task
-sudo docker compose up -d --force-recreate outline
-```
+        https://docs.practical.test/auth/oidc.callback
 
-Откройте https://docs.practical.test, выберите вход через Authentik и создайте тестовый документ. Обновите страницу, чтобы убедиться, что документ сохранился.
+8. В дополнительных настройках протокола установите Subject Mode «На основе имени пользователя» (Based on the User's username).
+9. В выбранных областях оставьте openid и profile. Добавьте Outline email verified и удалите стандартное сопоставление authentik default OAuth Mapping: OpenID 'email'. Два сопоставления области email одновременно назначать нельзя.
+10. Оставьте шифрование токенов выключенным, URI выхода пустым, если отдельный post-logout сценарий не настраивается. Привязки пользователей и групп можно не добавлять для учебного экземпляра.
+11. Создайте приложение и Provider.
 
-Подробные официальные инструкции: [интеграция Authentik и Outline](https://docs.goauthentik.io/integrations/services/outline/) и [настройка OIDC в Outline](https://docs.getoutline.com/s/hosting/doc/oidc-8CPBm6uC0I).
+Сохраните Client ID и Client Secret Provider в локальном менеджере паролей или другом закрытом месте. Client ID — идентификатор приложения; Client Secret — пароль провайдера. Секрет не публикуйте, не передавайте в Git и не отправляйте в чаты. Страница сведений Provider может показывать Client ID, но не секрет. Если секрет утерян, задайте новый в настройках Provider и синхронно обновите его в Outline.
+
+### 9.3. Передайте OIDC-данные Outline
+
+Ansible создаёт рабочий файл /opt/practical-task/.env на VM. Он содержит issuer URL, но значения Client ID и Client Secret появляются только после ручной настройки Authentik. Не редактируйте .env.example вместо рабочего серверного файла.
+
+Из Ubuntu WSL подключитесь к VM:
+
+        ssh <ПОЛЬЗОВАТЕЛЬ_VM>@<IP_VM>
+
+На приглашении VM вида пользователь@outline-vm откройте файл:
+
+        sudo nano /opt/practical-task/.env
+
+Найдите или добавьте в конец файла следующие переменные, заменив значения своими данными из Provider:
+
+        OIDC_CLIENT_ID=<Client ID из Authentik>
+        OIDC_CLIENT_SECRET=<Client Secret из Authentik>
+
+Compose формирует issuer URL из BASE_DOMAIN и slug outline. В серверном .env должно быть BASE_DOMAIN=practical.test; не меняйте issuer на другой адрес:
+
+        OIDC_ISSUER_URL=https://auth.practical.test/application/o/outline/
+
+Если OIDC_CLIENT_ID или OIDC_CLIENT_SECRET уже присутствуют, замените их значения вместо создания дубликатов. В файле не должно оставаться строк-заглушек. Не меняйте SECRET_KEY, UTILS_SECRET и пароли баз данных.
+
+В nano сохраните файл сочетанием Ctrl+O, подтвердите Enter и выйдите сочетанием Ctrl+X. Пересоздайте контейнер Outline, чтобы он прочитал настройки:
+
+        sudo docker compose -f /opt/practical-task/compose.yaml up -d --force-recreate outline
+
+Посмотрите журнал:
+
+        sudo docker compose -f /opt/practical-task/compose.yaml logs --since=5m outline
+
+При успешном запуске журнал содержит сообщения о регистрации OIDC plugin и успешном получении OIDC configuration. Не публикуйте журналы без проверки: в диагностических записях могут встречаться адреса пользователей и временные данные авторизации.
+
+### 9.4. Проверьте вход и завершите функциональную проверку
+
+1. Откройте https://docs.practical.test в Edge.
+2. Нажмите вход через Authentik и завершите вход учётной записью, у которой в Authentik указан действующий email.
+3. Убедитесь, что браузер вернулся на docs.practical.test и Outline открыл рабочее пространство.
+4. Создайте коллекцию и тестовый документ, например «Проверка развертывания».
+5. Обновите страницу, откройте документ повторно и убедитесь, что его содержимое сохранилось.
+6. Проверьте остальные сервисы по разделу «Проверка системы».
+7. Для проверки сохранения после перезапуска выполните на VM команды ниже. Убедитесь, что документ остался. Не используйте down -v: эта команда удалит тома с данными.
+
+        sudo docker compose -f /opt/practical-task/compose.yaml down
+        sudo docker compose -f /opt/practical-task/compose.yaml up -d
+
+Официальные инструкции: [интеграция Authentik и Outline](https://integrations.goauthentik.io/documentation/outline/) и [настройка OIDC в Outline](https://docs.getoutline.com/s/hosting/doc/oidc-8CPBm6uC0I).
 
 ## Доверие HTTPS-сертификату в Windows
 
-Для локального HTTPS Ansible создаёт собственный CA и серверный сертификат. Edge не доверяет этому CA автоматически.
+Для локального HTTPS Ansible создаёт собственный центр сертификации (CA) и серверный сертификат с именами docs и auth. Это локальная учебная схема: созданный CA не является публичным удостоверяющим центром. Edge и другие клиенты не доверяют ему автоматически.
 
-После развёртывания Ansible сохраняет открытый CA-сертификат в папке outputs рабочей копии проекта внутри Ubuntu WSL. Откройте эту папку в Проводнике Windows из Ubuntu WSL:
+После развёртывания Ansible копирует открытый CA-сертификат в папку outputs рабочей копии проекта в Ubuntu WSL. Откройте папку в Проводнике Windows:
 
-```bash
-explorer.exe "$(wslpath -w outputs)"
-```
+        explorer.exe "$(wslpath -w outputs)"
 
-Скопируйте файл ca-practical.test.crt в папку Downloads Windows. Устанавливайте только этот открытый сертификат. Приватный ключ certs/ca.key остаётся на VM и не должен передаваться.
+Скопируйте ca-practical.test.crt в папку Downloads Windows. Устанавливайте только этот открытый файл. Приватный ключ ca.key, серверные ключи и server.pem должны оставаться на VM; не передавайте и не коммитьте их.
 
-Откройте PowerShell от имени текущего пользователя и выполните:
+В PowerShell Windows от имени текущего пользователя установите CA в хранилище доверенных корневых сертификатов текущего пользователя:
 
-```powershell
-certutil -user -addstore -f Root "$env:USERPROFILE\Downloads\ca-practical.test.crt"
-```
+        certutil -user -addstore -f Root "$env:USERPROFILE\Downloads\ca-practical.test.crt"
 
-Закройте и заново откройте Edge. Затем откройте https://docs.practical.test. Если сертификат не доверен, проверьте, что установлен именно CA-файл проекта в хранилище текущего пользователя Windows.
+Закройте и заново откройте Edge. Откройте https://docs.practical.test и https://auth.practical.test. Сертификат доверен только на компьютерах, где установлен CA. Для другого компьютера передайте CA-сертификат безопасным способом и установите его отдельно.
+
+Для проверки HTTPS через Windows curl можно выполнить:
+
+        curl.exe --ssl-no-revoke --head https://docs.practical.test
+
+Флаг --ssl-no-revoke нужен только как обход ошибки проверки отзыва сертификата в локальной сети, если Windows не может проверить CRL частного CA. Он не отключает проверку цепочки сертификатов. Не используйте -k или --insecure.
+
+## Прокси Windows для локальных доменов
+
+Файл hosts направляет docs.practical.test и auth.practical.test на IP виртуальной машины. Если в Windows включён ручной прокси, браузер может отправлять запросы к этим именам через него. Это может привести к ERR_CONNECTION_CLOSED, даже если VM доступна по порту 443.
+
+Откройте «Параметры Windows» → «Сеть и Интернет» → «Прокси». Если включён ручной прокси, добавьте в список адресов, для которых прокси не используется, локальные имена проекта и IP VM. Записи в списке Windows обычно разделяются точкой с запятой:
+
+        *.practical.test;<IP_VM>
+
+Если в сети применяется PAC-файл или прокси управляется организацией, настройте исключения для этих имён согласно правилам сети либо временно отключите прокси для проверки. Не копируйте в проект адрес, порт или учётные данные личного прокси.
+
+После изменения файла hosts или исключений прокси обновите DNS-кэш в PowerShell:
+
+        ipconfig /flushdns
+
+Проверьте доступность HAProxy:
+
+        Test-NetConnection docs.practical.test -Port 443
+
+Ожидается TcpTestSucceeded: True. Затем откройте HTTPS-адрес в Edge. Если curl.exe сообщает CRYPT_E_NO_REVOCATION_CHECK, используйте проверочную команду с --ssl-no-revoke из раздела сертификатов.
 
 ## 10. Проверьте систему
 
@@ -344,7 +417,7 @@ sudo docker compose logs --tail 100 grafana
 
 ```powershell
 Test-NetConnection docs.practical.test -Port 443
-curl.exe --cacert "$env:USERPROFILE\Downloads\ca-practical.test.crt" -I https://docs.practical.test
+curl.exe --ssl-no-revoke --head https://docs.practical.test
 ```
 
 Для проверки порта ожидается TcpTestSucceeded: True. В Edge откройте:
@@ -357,6 +430,21 @@ curl.exe --cacert "$env:USERPROFILE\Downloads\ca-practical.test.crt" -I https://
 В PGAdmin добавьте подключение к базе Outline: Host postgres, Port 5432, Maintenance database outline, Username outline. Пароль — тот, который был введён при запуске Ansible.
 
 В Grafana откройте папку Infrastructure и дашборд Practical Task — services overview. Запросы up, probe_success, pg_up и haproxy_up помогают проверить состояние компонентов; значение 1 означает успешную проверку.
+
+## Критерии полного выполнения и проверки
+
+Система считается проверенной для учебного проекта, когда выполнены все пункты:
+
+- Репозиторий публичный, содержит README, Compose-конфигурацию, Ansible playbook, конфигурации HAProxy и мониторинга, но не содержит .env, паролей, OIDC Client Secret и приватных ключей.
+- Пользователь может развернуть стек на чистой локальной Ubuntu Server VM по этой инструкции.
+- Контейнеры запущены; все сервисы с healthcheck имеют статус healthy.
+- HTTPS-адреса Outline и Authentik открываются на компьютере-хосте без ошибки сертификата и обходят системный прокси.
+- Вход из Outline через Authentik завершается успешно; пользователь возвращается в рабочее пространство Outline.
+- Документ Outline открывается после обновления страницы и после обычной остановки/повторного запуска контейнеров без удаления volumes.
+- PGAdmin открывает подключение к PostgreSQL, Prometheus показывает ожидаемые targets со статусом UP, а дашборд Grafana отображает метрики.
+- Резервная копия создана, а восстановление проверено на отдельной временной VM, чтобы не перезаписывать рабочие данные.
+
+Не отмечайте пункт завершённым только по наличию конфигурации в репозитории: выполните проверку на работающей VM. Для независимой приёмки попросите другого человека повторить развёртывание из публичного репозитория по README.
 
 ## 11. Резервное копирование и восстановление
 
@@ -411,17 +499,39 @@ sudo poweroff
 
 ## 13. Устранение неполадок
 
-**Ansible не подключается по SSH.** Проверьте IP сервера, имя пользователя, сетевой режим VM и разрешение TCP-порта 22. Проверьте вход командой ssh <ПОЛЬЗОВАТЕЛЬ_VM>@<IP_VM>.
+**Ansible не подключается по SSH.** Проверьте IP сервера, имя пользователя, сетевой режим VM и SSH. Из Ubuntu WSL проверьте прямой вход командой ssh <ПОЛЬЗОВАТЕЛЬ_VM>@<IP_VM>. Адрес 192.168.231.1 в VMware NAT обычно является адресом Windows-хоста, а не гостевой VM; IP VM узнавайте командой hostname -I внутри Ubuntu Server.
 
-**Не открываются доменные имена.** Проверьте строку в файле hosts Windows: в ней должен быть актуальный IP VM и имена docs.practical.test и auth.practical.test.
+**Docker не найден.** Команды docker compose выполняются на VM, где установлен Docker. Если вы видите приглашение anna@DESKTOP-... в WSL, сначала подключитесь по SSH к VM. На приглашении вида пользователь@outline-vm выполните sudo docker compose -f /opt/practical-task/compose.yaml ps.
 
-**Браузер показывает ошибку сертификата.** Убедитесь, что CA-файл получен с управляющего компьютера безопасно и установлен в доверенное хранилище клиента. Затем перезапустите браузер.
+**Не открываются доменные имена.** Проверьте файл hosts Windows, запущенный Блокнот от имени администратора, и актуальный IP VM. Строка должна иметь вид: <IP_VM> docs.practical.test auth.practical.test. Затем выполните ipconfig /flushdns.
 
-**Контейнер перезапускается или не healthy.** На сервере выполните sudo docker compose ps, затем изучите журнал нужного сервиса через sudo docker compose logs --tail 100 <ИМЯ_СЕРВИСА>. Проверьте свободную RAM и место на диске командами free -h и df -h.
+**ERR_CONNECTION_CLOSED, хотя порт 443 доступен.** Проверьте «Параметры Windows» → «Сеть и Интернет» → «Прокси». Добавьте *.practical.test и IP VM в исключения прокси или временно отключите ручной прокси для проверки. Проверка TCP-порта сама по себе не доказывает, что браузер обходит прокси.
 
-**Outline не завершает вход через Authentik.** Сверьте redirect URI, issuer, slug outline, Client ID и Client Secret. После изменения .env пересоздайте контейнер Outline.
+**Ошибка сертификата или NET::ERR_CERT_AUTHORITY_INVALID.** Установите ca-practical.test.crt именно в хранилище Trusted Root текущего пользователя командой certutil из раздела сертификатов, затем перезапустите Edge. Не устанавливайте server.pem или ca.key. Для ошибки Windows curl CRYPT_E_NO_REVOCATION_CHECK используйте --ssl-no-revoke; не используйте --insecure.
 
-**После перезапуска VM изменился IP.** Снова выполните hostname -I в Ubuntu VM и обновите строку в файле hosts Windows.
+**Outline image не загружается из docker.getoutline.com.** Конфигурация проекта использует Docker Hub image outlinewiki/outline версии 1.13.0. Запускайте актуальный compose.yaml из репозитория и обновляйте рабочую копию проекта перед повторным запуском playbook.
+
+**HAProxy перезапускается или не читает server.pem.** Используйте актуальную версию ansible/deploy.yml: в ней задаются права каталога сертификатов и server.pem для чтения HAProxy. После обновления репозитория повторно выполните playbook. Не открывайте приватные ключи для всех пользователей и не добавляйте certs/server.pem в Git.
+
+**Контейнер перезапускается или unhealthy.** На VM выполните sudo docker compose -f /opt/practical-task/compose.yaml ps, затем посмотрите журнал соответствующего сервиса:
+
+        sudo docker compose -f /opt/practical-task/compose.yaml logs --tail=100 <ИМЯ_СЕРВИСА>
+
+Проверьте память и свободное место командами free -h и df -h.
+
+**Authentik показывает общую ошибку входа, а Outline — Authentication failed.** На VM проверьте свежие записи:
+
+        sudo docker compose -f /opt/practical-task/compose.yaml logs --since=10m outline authentik-server
+
+Если Authentik пишет Invalid client secret, значения OIDC_CLIENT_ID и OIDC_CLIENT_SECRET в серверном .env не соответствуют текущему Provider. Проверьте ID и задайте новый Client Secret в Provider; внесите тот же секрет в /opt/practical-task/.env, затем пересоздайте Outline:
+
+        sudo docker compose -f /opt/practical-task/compose.yaml up -d --force-recreate outline
+
+Если после декодирования ID token claim email_verified имеет значение false, проверьте, что выбранная область Provider содержит Outline email verified, а стандартное authentik default OAuth Mapping: OpenID 'email' удалено. Убедитесь, что у пользователя Authentik задан email. Не публикуйте токены и полные журналы: они могут содержать персональные данные и временные данные авторизации.
+
+**Authentik показывает событие update_latest_version с ошибкой.** Это фоновая проверка информации о версии и само по себе не означает ошибку входа. Для диагностики OIDC смотрите сообщения о token endpoint, invalid_client и scope mapping в свежих журналах authentik-server и Outline.
+
+**После перезапуска VM изменился IP.** Выполните hostname -I внутри Ubuntu VM, обновите IP в Windows hosts и список обхода прокси, затем выполните ipconfig /flushdns.
 
 ## Защита секретов и данных
 
